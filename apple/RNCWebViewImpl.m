@@ -20,6 +20,7 @@
 #endif // !TARGET_OS_OSX
 
 #import "objc/runtime.h"
+#import <stdatomic.h>
 
 static NSTimer *keyboardTimer;
 static NSString *const HistoryShimName = @"ReactNativeHistoryShim";
@@ -28,6 +29,16 @@ static NSString *const PageSpacersMessageHandlerName = @"pageSpacers";
 static NSString *const PageCurlMessageHandlerName = @"pageCurl";
 static NSURLCredential* clientAuthenticationCredential;
 static NSDictionary* customCertificatesForHost;
+
+static dispatch_queue_t RNCCookieCopyQueue(void) {
+  static dispatch_queue_t queue;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    queue = dispatch_queue_create("com.reactnativecommunity.webview.cookiecopy",
+                                  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+  });
+  return queue;
+}
 
 NSString *const CUSTOM_SELECTOR = @"_CUSTOM_SELECTOR_";
 
@@ -143,6 +154,7 @@ RCTAutoInsetsProtocol>
 #endif // !TARGET_OS_OSX
   BOOL _savedHideKeyboardAccessoryView;
   BOOL _savedKeyboardDisplayRequiresUserAction;
+  atomic_long _cookieCopyGeneration;
 
   // Workaround for StatusBar appearance bug for iOS 12
   // https://github.com/react-native-webview/react-native-webview/issues/62
@@ -1916,11 +1928,19 @@ didFinishNavigation:(WKNavigation *)navigation
 {
   if (@available(iOS 11.0, *)) {
     if(_sharedCookiesEnabled) {
-      // Write all cookies from WKWebView back to sharedHTTPCookieStorage
+      // Write all cookies from WKWebView back to sharedHTTPCookieStorage, off the main thread:
+      // each setCookie re-sorts the whole jar, which took seconds with many cookies
       [cookieStore getAllCookies:^(NSArray* cookies) {
-        for (NSHTTPCookie *cookie in cookies) {
-          [[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookie:cookie];
-        }
+        long generation = atomic_fetch_add(&self->_cookieCopyGeneration, 1) + 1;
+        dispatch_async(RNCCookieCopyQueue(), ^{
+          for (NSHTTPCookie *cookie in cookies) {
+            // a newer snapshot has arrived: this one may hold cookies deleted since
+            if (atomic_load(&self->_cookieCopyGeneration) != generation) {
+              return;
+            }
+            [[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookie:cookie];
+          }
+        });
       }];
     }
   }
