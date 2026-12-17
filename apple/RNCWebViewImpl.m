@@ -20,6 +20,7 @@
 #endif // !TARGET_OS_OSX
 
 #import "objc/runtime.h"
+#import <stdatomic.h>
 
 static NSTimer *keyboardTimer;
 static NSString *const HistoryShimName = @"ReactNativeHistoryShim";
@@ -153,6 +154,7 @@ RCTAutoInsetsProtocol>
 #endif // !TARGET_OS_OSX
   BOOL _savedHideKeyboardAccessoryView;
   BOOL _savedKeyboardDisplayRequiresUserAction;
+  atomic_long _cookieCopyGeneration;
 
   // Workaround for StatusBar appearance bug for iOS 12
   // https://github.com/react-native-webview/react-native-webview/issues/62
@@ -1929,7 +1931,12 @@ didFinishNavigation:(WKNavigation *)navigation
       // Write all cookies from WKWebView back to sharedHTTPCookieStorage, off the main thread:
       // each setCookie re-sorts the whole jar, which took seconds with many cookies
       [cookieStore getAllCookies:^(NSArray* cookies) {
+        long generation = atomic_fetch_add(&self->_cookieCopyGeneration, 1) + 1;
         dispatch_async(RNCCookieCopyQueue(), ^{
+          // a newer snapshot is queued: this one may hold cookies deleted since
+          if (atomic_load(&self->_cookieCopyGeneration) != generation) {
+            return;
+          }
           for (NSHTTPCookie *cookie in cookies) {
             [[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookie:cookie];
           }
