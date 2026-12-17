@@ -29,6 +29,16 @@ static NSString *const PageCurlMessageHandlerName = @"pageCurl";
 static NSURLCredential* clientAuthenticationCredential;
 static NSDictionary* customCertificatesForHost;
 
+static dispatch_queue_t RNCCookieCopyQueue(void) {
+  static dispatch_queue_t queue;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    queue = dispatch_queue_create("com.reactnativecommunity.webview.cookiecopy",
+                                  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+  });
+  return queue;
+}
+
 NSString *const CUSTOM_SELECTOR = @"_CUSTOM_SELECTOR_";
 
 #if TARGET_OS_IOS
@@ -1916,11 +1926,14 @@ didFinishNavigation:(WKNavigation *)navigation
 {
   if (@available(iOS 11.0, *)) {
     if(_sharedCookiesEnabled) {
-      // Write all cookies from WKWebView back to sharedHTTPCookieStorage
+      // Write all cookies from WKWebView back to sharedHTTPCookieStorage, off the main thread:
+      // each setCookie re-sorts the whole jar, which took seconds with many cookies
       [cookieStore getAllCookies:^(NSArray* cookies) {
-        for (NSHTTPCookie *cookie in cookies) {
-          [[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookie:cookie];
-        }
+        dispatch_async(RNCCookieCopyQueue(), ^{
+          for (NSHTTPCookie *cookie in cookies) {
+            [[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookie:cookie];
+          }
+        });
       }];
     }
   }
