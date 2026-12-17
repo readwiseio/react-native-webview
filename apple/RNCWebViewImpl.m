@@ -1933,11 +1933,11 @@ didFinishNavigation:(WKNavigation *)navigation
       [cookieStore getAllCookies:^(NSArray* cookies) {
         long generation = atomic_fetch_add(&self->_cookieCopyGeneration, 1) + 1;
         dispatch_async(RNCCookieCopyQueue(), ^{
-          // a newer snapshot is queued: this one may hold cookies deleted since
-          if (atomic_load(&self->_cookieCopyGeneration) != generation) {
-            return;
-          }
           for (NSHTTPCookie *cookie in cookies) {
+            // a newer snapshot has arrived: this one may hold cookies deleted since
+            if (atomic_load(&self->_cookieCopyGeneration) != generation) {
+              return;
+            }
             [[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookie:cookie];
           }
         });
