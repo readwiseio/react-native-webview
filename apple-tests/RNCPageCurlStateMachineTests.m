@@ -1,5 +1,21 @@
 #import <XCTest/XCTest.h>
 #import "RNCPageCurlStateMachine.h"
+#import "RNCWebViewPageCurl.h"
+
+@interface FakeUIVariableDelayLoupeGesture : UILongPressGestureRecognizer
+@end
+@implementation FakeUIVariableDelayLoupeGesture
+@end
+
+@interface FakeUITextRangeAdjustmentGestureRecognizer : UIPanGestureRecognizer
+@end
+@implementation FakeUITextRangeAdjustmentGestureRecognizer
+@end
+
+@interface FakeUITextRefinementPanGestureRecognizer : UIPanGestureRecognizer
+@end
+@implementation FakeUITextRefinementPanGestureRecognizer
+@end
 
 static NSDictionary *Settle(NSInteger page, NSInteger chunk)
 {
@@ -708,6 +724,46 @@ typedef NSArray<RNCPageCurlEffect *> *(^RNCPageCurlEvent)(RNCPageCurlStateMachin
     }
     [self checkSequence:sequence events:events];
   }
+}
+
+- (void)testWebGestureClassification
+{
+  // Recreated selection loupe can transiently report minimumPressDuration == 0; curl must still wait on it
+  FakeUIVariableDelayLoupeGesture *loupe = [FakeUIVariableDelayLoupeGesture new];
+  loupe.minimumPressDuration = 0.0;
+  XCTAssertEqual(RNCPageCurlClassifyWebGesture(loupe), RNCPageCurlWebGesturePrecedeCurl);
+
+  // Text-selection handle and refinement pans on WKContentView must precede curl, never yield to it
+  XCTAssertEqual(RNCPageCurlClassifyWebGesture([FakeUITextRangeAdjustmentGestureRecognizer new]),
+                 RNCPageCurlWebGesturePrecedeCurl);
+  XCTAssertEqual(RNCPageCurlClassifyWebGesture([FakeUITextRefinementPanGestureRecognizer new]),
+                 RNCPageCurlWebGesturePrecedeCurl);
+
+  // Generic pans keep yielding to curl
+  XCTAssertEqual(RNCPageCurlClassifyWebGesture([UIPanGestureRecognizer new]), RNCPageCurlWebGestureYieldToCurl);
+
+  // Long holds (>= 0.30s) precede curl; short tap-highlight holds (< 0.30s) yield to curl
+  UILongPressGestureRecognizer *longHold = [UILongPressGestureRecognizer new];
+  longHold.minimumPressDuration = 0.5;
+  XCTAssertEqual(RNCPageCurlClassifyWebGesture(longHold), RNCPageCurlWebGesturePrecedeCurl);
+  UILongPressGestureRecognizer *shortHold = [UILongPressGestureRecognizer new];
+  shortHold.minimumPressDuration = 0.12;
+  XCTAssertEqual(RNCPageCurlClassifyWebGesture(shortHold), RNCPageCurlWebGestureYieldToCurl);
+}
+
+- (void)testPanHoldGuard
+{
+  // Immediate flick and early-moving slow drag are allowed even if the pan begins after 0.30s
+  XCTAssertFalse(RNCPageCurlShouldRefusePanForHold(YES, YES, 10.0, 10.016, 10.025));
+  XCTAssertFalse(RNCPageCurlShouldRefusePanForHold(YES, YES, 10.0, 10.233, 10.500));
+
+  // Threshold boundary: 299ms stationary is allowed, 300ms+ stationary is refused (moved or not yet moved)
+  XCTAssertFalse(RNCPageCurlShouldRefusePanForHold(YES, NO, 10.0, 0, 10.299));
+  XCTAssertTrue(RNCPageCurlShouldRefusePanForHold(YES, NO, 10.0, 0, 10.300));
+  XCTAssertTrue(RNCPageCurlShouldRefusePanForHold(YES, YES, 10.0, 10.780, 10.800));
+
+  // Without an active observed touch, stale timestamps cannot qualify a pan
+  XCTAssertTrue(RNCPageCurlShouldRefusePanForHold(NO, YES, 10.0, 10.016, 10.025));
 }
 
 @end
