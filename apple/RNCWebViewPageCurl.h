@@ -6,6 +6,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef void (^RNCPageCurlEventBlock)(NSDictionary *event);
 
+typedef NS_ENUM(NSInteger, RNCPageCurlWebGestureDisposition) {
+  RNCPageCurlWebGestureIgnore = 0,
+  RNCPageCurlWebGestureYieldToCurl,
+  RNCPageCurlWebGesturePrecedeCurl,
+};
+
+FOUNDATION_EXPORT RNCPageCurlWebGestureDisposition RNCPageCurlClassifyWebGesture(
+    UIGestureRecognizer *recognizer);
+FOUNDATION_EXPORT BOOL RNCPageCurlShouldRefusePanForHold(
+    BOOL hasActiveTouch, BOOL moved, CFTimeInterval startTime, CFTimeInterval firstMoveTime, CFTimeInterval now);
+
 /**
  * Apple Books-style page curl over a WKWebView. Pages are bitmaps baked with
  * takeSnapshot; a Metal renderer draws them above the webview and is hidden at

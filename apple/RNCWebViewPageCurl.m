@@ -88,6 +88,7 @@ static CGFloat RNCPageCurlEaseInOut(CGFloat t)
 @property (nonatomic, copy) void (^onTouchesEnded)(void);
 @property (nonatomic, assign) CGPoint startPoint;
 @property (nonatomic, assign) CFTimeInterval startTime;
+@property (nonatomic, assign) CFTimeInterval firstMoveTime;
 @property (nonatomic, assign) BOOL moved;
 // the first finger down; later fingers are ignored until it lifts
 @property (nonatomic, weak) UITouch *touch;
@@ -104,6 +105,7 @@ static CGFloat RNCPageCurlEaseInOut(CGFloat t)
   self.touch = touches.anyObject;
   self.startPoint = [self.touch locationInView:self.view];
   self.startTime = CACurrentMediaTime();
+  self.firstMoveTime = 0;
   self.moved = NO;
   if (self.onTouchesBegan) {
     self.onTouchesBegan();
@@ -120,7 +122,8 @@ static CGFloat RNCPageCurlEaseInOut(CGFloat t)
   CGPoint point = [touch locationInView:self.view];
   if (!self.moved && (fabs(point.x - self.startPoint.x) > 8 || fabs(point.y - self.startPoint.y) > 8)) {
     self.moved = YES;
-    RNCPageCurlLog(@"[page-curl] touch moved past 8pt after %.0fms", (CACurrentMediaTime() - self.startTime) * 1000);
+    self.firstMoveTime = CACurrentMediaTime();
+    RNCPageCurlLog(@"[page-curl] touch moved past 8pt after %.0fms", (self.firstMoveTime - self.startTime) * 1000);
   }
 }
 
@@ -545,8 +548,40 @@ typedef struct {
 // touch scrolling off in every scroll view inside the webview (rescanned at each touch-down: WebKit
 // adds more as chunks load) and its pans wait for the curl pan; not undone, the caller remounts.
 // The curl pan itself waits for WebKit's long holds (the selection loupe at 0.5s, link lift at
-// 0.65s): a hold fails as soon as the finger moves, so a drag still curls at once, and a still
-// finger selects. The short holds (tap highlight at 0.12s) keep waiting on the pan like the pans do
+// 0.65s) and UIKit's text-selection handle/refinement recognizers: a hold fails as soon as the
+// finger moves, and handle drags fail when no handle is touched, so a normal swipe still curls at
+// once while selection gestures win. The short holds (tap highlight at 0.12s) and generic web pans
+// keep waiting on the curl pan.
+RNCPageCurlWebGestureDisposition RNCPageCurlClassifyWebGesture(UIGestureRecognizer *recognizer)
+{
+  NSString *className = NSStringFromClass([recognizer class]);
+  if ([className containsString:@"Loupe"] ||
+      [className containsString:@"TextRangeAdjustment"] ||
+      [className containsString:@"TextRefinement"]) {
+    return RNCPageCurlWebGesturePrecedeCurl;
+  }
+  if ([recognizer isKindOfClass:[UILongPressGestureRecognizer class]]) {
+    UILongPressGestureRecognizer *hold = (UILongPressGestureRecognizer *)recognizer;
+    return hold.minimumPressDuration >= RNCPageCurlIntentHoldSeconds
+        ? RNCPageCurlWebGesturePrecedeCurl
+        : RNCPageCurlWebGestureYieldToCurl;
+  }
+  if ([recognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
+    return RNCPageCurlWebGestureYieldToCurl;
+  }
+  return RNCPageCurlWebGestureIgnore;
+}
+
+BOOL RNCPageCurlShouldRefusePanForHold(
+    BOOL hasActiveTouch, BOOL moved, CFTimeInterval startTime, CFTimeInterval firstMoveTime, CFTimeInterval now)
+{
+  if (!hasActiveTouch || startTime <= 0) {
+    return YES;
+  }
+  CFTimeInterval heldUntil = moved ? firstMoveTime : now;
+  return heldUntil - startTime >= RNCPageCurlIntentHoldSeconds;
+}
+
 - (void)makeWebPansYieldToCurl
 {
   if (_webView == nil || _pan == nil) {
@@ -570,16 +605,18 @@ typedef struct {
       if (recognizer == _pan) {
         continue;
       }
-      UILongPressGestureRecognizer *hold = [recognizer isKindOfClass:[UILongPressGestureRecognizer class]] ? (UILongPressGestureRecognizer *)recognizer : nil;
-      if (hold != nil && hold.minimumPressDuration >= RNCPageCurlIntentHoldSeconds) {
-        if (![_knownHolds containsObject:hold]) {
-          [_knownHolds addObject:hold];
-          RNCPageCurlLog(@"[page-curl] curl pan waits on %@ (%.2fs, %.0fpt)", NSStringFromClass([hold class]), hold.minimumPressDuration,
-                hold.allowableMovement);
+      RNCPageCurlWebGestureDisposition disposition = RNCPageCurlClassifyWebGesture(recognizer);
+      if (disposition == RNCPageCurlWebGesturePrecedeCurl) {
+        if (![_knownHolds containsObject:recognizer]) {
+          [_knownHolds addObject:recognizer];
+          UILongPressGestureRecognizer *hold = [recognizer isKindOfClass:[UILongPressGestureRecognizer class]]
+              ? (UILongPressGestureRecognizer *)recognizer : nil;
+          RNCPageCurlLog(@"[page-curl] curl pan waits on %@ (%.2fs, %.0fpt)", NSStringFromClass([recognizer class]),
+                hold != nil ? hold.minimumPressDuration : 0.0, hold != nil ? hold.allowableMovement : 0.0);
         }
-        [_pan requireGestureRecognizerToFail:hold];
+        [_pan requireGestureRecognizerToFail:recognizer];
         holds += 1;
-      } else if (hold != nil || [recognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
+      } else if (disposition == RNCPageCurlWebGestureYieldToCurl) {
         [recognizer requireGestureRecognizerToFail:_pan];
         recognizers += 1;
       }
@@ -1409,6 +1446,19 @@ typedef struct {
 {
   if (gestureRecognizer != _pan) {
     return YES;
+  }
+  if (_touchObserver.touch == nil) {
+    RNCPageCurlLog(@"[page-curl] pan refused: no active observed touch");
+    return NO;
+  }
+  CFTimeInterval now = CACurrentMediaTime();
+  // A finger that stayed stationary past the intent-hold threshold before moving was meant to
+  // interact with text, not turn a page; swipes that began moving early are still allowed.
+  if (RNCPageCurlShouldRefusePanForHold(
+          YES, _touchObserver.moved, _touchObserver.startTime, _touchObserver.firstMoveTime, now)) {
+    CFTimeInterval held = (_touchObserver.moved ? _touchObserver.firstMoveTime : now) - _touchObserver.startTime;
+    RNCPageCurlLog(@"[page-curl] pan refused: long hold (%.0fms)", held * 1000);
+    return NO;
   }
   // the curl pan claims every drag while the curl is on, so WebKit's pans never scroll the page
   // themselves; if the controller is busy the turn starts once it is idle
