@@ -39,6 +39,8 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
     case RNCPageCurlEffectBake:
       return [NSString stringWithFormat:@"bake page %@ chunk %@%@", self.settle[@"page"], self.settle[@"chunkIndex"],
               self.direction ? [NSString stringWithFormat:@", only the %@ slot", self.direction] : @""];
+    case RNCPageCurlEffectRefreshCurrent:
+      return [NSString stringWithFormat:@"refresh current page %@ chunk %@", self.settle[@"page"], self.settle[@"chunkIndex"]];
     case RNCPageCurlEffectBlankSlots: return @"blank slots";
     case RNCPageCurlEffectShowLandedPage: return [NSString stringWithFormat:@"show landed %@", self.direction];
     case RNCPageCurlEffectShowCurrentPage: return @"show current page";
@@ -160,7 +162,17 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
 - (void)bakeKeptOrIdle:(NSString *)reason into:(NSMutableArray<RNCPageCurlEffect *> *)effects
 {
   if (_keptSettle != nil) {
-    [self bake:_keptSettle into:effects];
+    NSDictionary *kept = _keptSettle;
+    _keptSettle = nil;
+    if ([self canRefreshCurrentInPlace:kept]) {
+      _bakedSettle = kept;
+      [self setState:RNCPageCurlStateIdle reason:reason into:effects];
+      RNCPageCurlEffect *effect = [RNCPageCurlEffect effectOfKind:RNCPageCurlEffectRefreshCurrent];
+      effect.settle = kept;
+      [effects addObject:effect];
+      return;
+    }
+    [self bake:kept into:effects];
     return;
   }
   [self setState:RNCPageCurlStateIdle reason:reason into:effects];
@@ -215,7 +227,18 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
 {
   NSMutableArray<RNCPageCurlEffect *> *effects = [NSMutableArray array];
   if (_state == RNCPageCurlStateBaking || _state == RNCPageCurlStateAnimating) {
-    _keptSettle = settle;
+    if (_state == RNCPageCurlStateBaking && _keptSettle == nil && [self settleMatchesBakedRevision:settle]) {
+      [effects addObject:[self note:@"already baking this revision; skipped"]];
+      return effects;
+    }
+    // never let a current-only visual update downgrade a queued full bake
+    if (_keptSettle != nil && ![_keptSettle[@"currentOnly"] boolValue] && [settle[@"currentOnly"] boolValue]) {
+      NSMutableDictionary *merged = [settle mutableCopy];
+      [merged removeObjectForKey:@"currentOnly"];
+      _keptSettle = merged;
+    } else {
+      _keptSettle = settle;
+    }
     [effects addObject:[self note:[NSString stringWithFormat:@"settle kept until the %@ ends", RNCPageCurlStateName(_state)]]];
     return effects;
   }
@@ -223,6 +246,19 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
   if (_awaitingLanding && [self settle:settle namesSamePageAs:_bakedSettle]) {
     [effects addObject:[self note:@"settle for the page just left; dropped"]];
     return effects;
+  }
+  if (_state == RNCPageCurlStateIdle && !_awaitingLanding && _landedDirection == nil) {
+    if ([self settleMatchesBakedRevision:settle]) {
+      [effects addObject:[self note:@"already baked this revision; skipped"]];
+      return effects;
+    }
+    if ([self canRefreshCurrentInPlace:settle]) {
+      _bakedSettle = settle;
+      RNCPageCurlEffect *effect = [RNCPageCurlEffect effectOfKind:RNCPageCurlEffectRefreshCurrent];
+      effect.settle = settle;
+      [effects addObject:effect];
+      return effects;
+    }
   }
   [self bake:settle into:effects];
   return effects;
@@ -306,6 +342,7 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
   }
   // the slots describe another page now
   _landedDirection = nil;
+  _bakedSettle = nil;
   [effects addObject:[RNCPageCurlEffect effectOfKind:RNCPageCurlEffectBlankSlots]];
   if (_keptSettle != nil) {
     [self bake:_keptSettle into:effects];
@@ -346,6 +383,7 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
   }
   // no settle is coming: open input with nothing to curl onto until the manager settles on its own
   _landedDirection = nil;
+  _bakedSettle = nil;
   [effects addObject:[RNCPageCurlEffect effectOfKind:RNCPageCurlEffectBlankSlots]];
   [self setState:RNCPageCurlStateIdle reason:@"settle request failed" into:effects];
   return effects;
@@ -356,6 +394,7 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
   NSMutableArray<RNCPageCurlEffect *> *effects = [NSMutableArray array];
   // a busy machine needs nothing more: the settle that comes back is kept and baked when it frees
   _landedDirection = nil;
+  _bakedSettle = nil;
   [self awaitSettleIfResting:reason into:effects];
   [self requestSettleInto:effects];
   return effects;
@@ -368,6 +407,32 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
   return other != nil &&
       [settle[@"page"] integerValue] == [other[@"page"] integerValue] &&
       [settle[@"chunkIndex"] integerValue] == [other[@"chunkIndex"] integerValue];
+}
+
+- (BOOL)settle:(NSDictionary *)settle matchesBakedLayout:(NSDictionary *)other
+{
+  return [self settle:settle namesSamePageAs:other] &&
+      [settle[@"totalPages"] integerValue] == [other[@"totalPages"] integerValue] &&
+      [settle[@"isLastChunk"] boolValue] == [other[@"isLastChunk"] boolValue];
+}
+
+- (BOOL)settleMatchesBakedRevision:(NSDictionary *)settle
+{
+  id revision = settle[@"revision"];
+  return revision != nil && _bakedSettle != nil &&
+      [revision isEqual:_bakedSettle[@"revision"]] &&
+      [self settle:settle matchesBakedLayout:_bakedSettle];
+}
+
+// only the visual appearance of the already-baked current page changed (e.g. a highlight on it);
+// neighbor slots are still valid, so native can re-snapshot current in place without blocking input
+- (BOOL)canRefreshCurrentInPlace:(NSDictionary *)settle
+{
+  return [settle[@"currentOnly"] boolValue] &&
+      _bakedSettle != nil &&
+      !_awaitingLanding &&
+      _landedDirection == nil &&
+      [self settle:settle matchesBakedLayout:_bakedSettle];
 }
 
 @end

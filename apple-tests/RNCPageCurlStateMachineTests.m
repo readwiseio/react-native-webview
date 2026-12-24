@@ -30,6 +30,13 @@ static NSDictionary *RevisedSettle(NSInteger page, NSInteger chunk, NSInteger re
   return settle;
 }
 
+static NSDictionary *CurrentOnlySettle(NSInteger page, NSInteger chunk, NSInteger revision)
+{
+  NSMutableDictionary *settle = [RevisedSettle(page, chunk, revision) mutableCopy];
+  settle[@"currentOnly"] = @YES;
+  return settle;
+}
+
 // one line per effect the controller has to carry out; notes are log lines only
 static NSArray<NSString *> *Describe(NSArray<RNCPageCurlEffect *> *effects)
 {
@@ -42,6 +49,9 @@ static NSArray<NSString *> *Describe(NSArray<RNCPageCurlEffect *> *effects)
       case RNCPageCurlEffectBake:
         [lines addObject:[NSString stringWithFormat:@"bake page %@ chunk %@%@", effect.settle[@"page"], effect.settle[@"chunkIndex"],
                           effect.direction ? [NSString stringWithFormat:@" (%@ slot only)", effect.direction] : @""]];
+        break;
+      case RNCPageCurlEffectRefreshCurrent:
+        [lines addObject:[NSString stringWithFormat:@"refresh current page %@ chunk %@", effect.settle[@"page"], effect.settle[@"chunkIndex"]]];
         break;
       case RNCPageCurlEffectBlankSlots:
         [lines addObject:@"blank slots"];
@@ -635,6 +645,7 @@ typedef NSArray<RNCPageCurlEffect *> *(^RNCPageCurlEvent)(RNCPageCurlStateMachin
     @"settled 3": ^(RNCPageCurlStateMachine *m, NSUInteger token) { return [m settled:Settle(3, 1)]; },
     @"settled 4": ^(RNCPageCurlStateMachine *m, NSUInteger token) { return [m settled:Settle(4, 1)]; },
     @"settled 4 revised": ^(RNCPageCurlStateMachine *m, NSUInteger token) { return [m settled:RevisedSettle(4, 1, 7)]; },
+    @"settled 4 currentOnly": ^(RNCPageCurlStateMachine *m, NSUInteger token) { return [m settled:CurrentOnlySettle(4, 1, 8)]; },
     @"unsettled": ^(RNCPageCurlStateMachine *m, NSUInteger token) { return [m unsettled]; },
     @"touchEnded": ^(RNCPageCurlStateMachine *m, NSUInteger token) { return [m touchEnded]; },
     @"tapped": ^(RNCPageCurlStateMachine *m, NSUInteger token) { return [m tapped]; },
@@ -764,6 +775,64 @@ typedef NSArray<RNCPageCurlEffect *> *(^RNCPageCurlEvent)(RNCPageCurlStateMachin
 
   // Without an active observed touch, stale timestamps cannot qualify a pan
   XCTAssertTrue(RNCPageCurlShouldRefusePanForHold(NO, YES, 10.0, 10.016, 10.025));
+}
+
+#pragma mark - non-blocking current-only refresh and duplicate revisions
+
+- (void)testCurrentOnlySettleWhileIdleRefreshesCurrentWithoutBlockingInput
+{
+  [_machine enable];
+  [_machine settled:RevisedSettle(3, 1, 7)];
+  [_machine bakeFinished:YES];
+
+  XCTAssertEqualObjects(Describe([_machine settled:CurrentOnlySettle(3, 1, 8)]),
+                        (@[@"refresh current page 3 chunk 1"]));
+  XCTAssertEqual(_machine.state, RNCPageCurlStateIdle);
+  XCTAssertTrue(_machine.canBeginTurn);
+
+  // A subsequent current-only settle for a different page still does a full bake
+  XCTAssertEqualObjects(Describe([_machine settled:CurrentOnlySettle(4, 1, 9)]),
+                        (@[@"state baking (settle)", @"bake page 4 chunk 1"]));
+}
+
+- (void)testCurrentOnlySettleKeptDuringBakeRefreshesCurrentAfterGoingIdle
+{
+  [_machine enable];
+  [_machine settled:RevisedSettle(3, 1, 7)];
+  [_machine settled:CurrentOnlySettle(3, 1, 8)];
+  XCTAssertEqualObjects(Describe([_machine bakeFinished:YES]),
+                        (@[@"state idle (baked)", @"refresh current page 3 chunk 1"]));
+  XCTAssertEqual(_machine.state, RNCPageCurlStateIdle);
+}
+
+- (void)testCurrentOnlySettleDoesNotDowngradeQueuedFullBake
+{
+  [_machine enable];
+  [_machine settled:RevisedSettle(3, 1, 7)];
+  [_machine settled:RevisedSettle(3, 1, 8)];
+  [_machine settled:CurrentOnlySettle(3, 1, 9)];
+  XCTAssertEqualObjects(Describe([_machine bakeFinished:YES]),
+                        (@[@"bake page 3 chunk 1"]));
+  XCTAssertEqual(_machine.state, RNCPageCurlStateBaking);
+}
+
+- (void)testCurrentOnlySettleAfterFailedBakeStillRunsFullBake
+{
+  [_machine enable];
+  [_machine settled:RevisedSettle(3, 1, 7)];
+  [_machine settled:CurrentOnlySettle(3, 1, 8)];
+  XCTAssertEqualObjects(Describe([_machine bakeFinished:NO]),
+                        (@[@"blank slots", @"bake page 3 chunk 1"]));
+  XCTAssertEqual(_machine.state, RNCPageCurlStateBaking);
+}
+
+- (void)testDuplicateRevisionSettleWhileIdleIsSkipped
+{
+  [_machine enable];
+  [_machine settled:RevisedSettle(3, 1, 7)];
+  [_machine bakeFinished:YES];
+  XCTAssertEqualObjects(Describe([_machine settled:RevisedSettle(3, 1, 7)]), (@[]));
+  XCTAssertEqual(_machine.state, RNCPageCurlStateIdle);
 }
 
 @end

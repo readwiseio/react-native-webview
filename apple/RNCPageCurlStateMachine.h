@@ -23,6 +23,8 @@ typedef NS_ENUM(NSInteger, RNCPageCurlEffectKind) {
   // snapshot the slots around the page `settle` names, then report bakeFinished:; with a `direction`, only
   // the slot beyond the page in that direction, since the turn there already rotated the other two
   RNCPageCurlEffectBake,
+  // snapshot only the current page in place without leaving idle or blocking input
+  RNCPageCurlEffectRefreshCurrent,
   // the slots describe another page: no direction curls until the next bake
   RNCPageCurlEffectBlankSlots,
   // the turn toward `direction` landed: the cover shows that page
