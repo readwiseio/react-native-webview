@@ -252,6 +252,12 @@ typedef struct {
   // a bake step still in flight from a torn-down controller stops; setSpine tears down and re-enables,
   // which _enabled alone cannot tell apart
   NSUInteger _teardownCount;
+  // incremented on every touch-down so an in-place current-page refresh drops snapshots taken mid-touch
+  NSUInteger _touchGeneration;
+  // incremented whenever a full bake, turn, or settle wait supersedes an in-place current refresh
+  NSUInteger _fullBakeSerial;
+  BOOL _currentRefreshInFlight;
+  BOOL _currentRefreshPending;
   // the page the webview rests on; pages count from 0 inside the chunk
   NSInteger _page;
   NSInteger _lastPage;
@@ -510,6 +516,7 @@ typedef struct {
       return;
     }
     UIView *hit = strongSelf->_touchObserver.touch.view;
+    strongSelf->_touchGeneration += 1;
     strongSelf->_touchReachedWebView = hit != nil && strongSelf->_webView != nil && [hit isDescendantOfView:strongSelf->_webView];
     strongSelf->_touchHitBlocker = hit != nil && hit == strongSelf->_inputBlocker;
     RNCPageCurlLog(@"[page-curl] touches began; state=%@ reachedWebView=%d", RNCPageCurlStateName(strongSelf->_machine.state), strongSelf->_touchReachedWebView);
@@ -522,16 +529,19 @@ typedef struct {
       return;
     }
     BOOL moved = strongSelf->_touchObserver.moved;
-    RNCPageCurlLog(@"[page-curl] touches ended; moved=%d state=%@ reachedWebView=%d", moved, RNCPageCurlStateName(strongSelf->_machine.state),
-                   strongSelf->_touchReachedWebView);
-    if (!moved && strongSelf->_touchReachedWebView && strongSelf->_machine.state == RNCPageCurlStateIdle) {
+    BOOL quick = CACurrentMediaTime() - strongSelf->_touchObserver.startTime < RNCPageCurlTapSeconds;
+    RNCPageCurlLog(@"[page-curl] touches ended; moved=%d quick=%d state=%@ reachedWebView=%d", moved, quick,
+                   RNCPageCurlStateName(strongSelf->_machine.state), strongSelf->_touchReachedWebView);
+    if (!moved && quick && strongSelf->_touchReachedWebView && strongSelf->_machine.state == RNCPageCurlStateIdle) {
       [strongSelf apply:[strongSelf->_machine tapped]];
       [strongSelf emit:@"tap" direction:nil detail:nil];
       return;
     }
-    BOOL quick = CACurrentMediaTime() - strongSelf->_touchObserver.startTime < RNCPageCurlTapSeconds;
     if (!moved && quick && strongSelf->_touchHitBlocker) {
       [strongSelf queueTapTurnAt:strongSelf->_touchObserver.startPoint];
+    }
+    if (strongSelf->_currentRefreshPending && strongSelf->_machine.state == RNCPageCurlStateIdle) {
+      [strongSelf refreshCurrentSlotInPlace];
     }
   };
   [host addGestureRecognizer:_touchObserver];
@@ -675,6 +685,8 @@ BOOL RNCPageCurlShouldRefusePanForHold(
   [_queuedTapTurns removeAllObjects];
   _hasTapZones = NO;
   _edgeEmitted = NO;
+  _currentRefreshInFlight = NO;
+  _currentRefreshPending = NO;
 }
 
 - (void)layoutWithBounds:(CGRect)bounds
@@ -1112,6 +1124,71 @@ BOOL RNCPageCurlShouldRefusePanForHold(
   }];
 }
 
+// Re-snapshots only the current slot while the webview stays stationary and interactive;
+// never raises the input blocker, and defers/retries if a finger touches down mid-snapshot.
+- (void)refreshCurrentSlotInPlace
+{
+  WKWebView *webView = _webView;
+  if (webView == nil || _renderer == nil || _machine.state != RNCPageCurlStateIdle) {
+    return;
+  }
+  if (_touchObserver.touch != nil || [self panActive] || _turnDirection != nil) {
+    _currentRefreshPending = YES;
+    RNCPageCurlLog(@"[page-curl] current-only refresh deferred: touch active");
+    return;
+  }
+  if (_currentRefreshInFlight) {
+    _currentRefreshPending = YES;
+    return;
+  }
+  _currentRefreshInFlight = YES;
+  _currentRefreshPending = NO;
+  WKSnapshotConfiguration *config = [WKSnapshotConfiguration new];
+  config.afterScreenUpdates = YES;
+  CFTimeInterval start = CACurrentMediaTime();
+  NSUInteger teardownCount = _teardownCount;
+  NSUInteger fullBakeSerial = _fullBakeSerial;
+  NSUInteger touchGeneration = _touchGeneration;
+  __weak __typeof(self) weakSelf = self;
+  [webView takeSnapshotWithConfiguration:config completionHandler:^(UIImage *image, NSError *error) {
+    __strong __typeof(weakSelf) strongSelf = weakSelf;
+    if (strongSelf == nil) {
+      return;
+    }
+    strongSelf->_currentRefreshInFlight = NO;
+    double ms = (CACurrentMediaTime() - start) * 1000.0;
+    if (teardownCount != strongSelf->_teardownCount) {
+      return;
+    }
+    if (strongSelf->_fullBakeSerial != fullBakeSerial) {
+      RNCPageCurlLog(@"[page-curl] current-only snapshot dropped (%.1fms): superseded", ms);
+      return;
+    }
+    if (strongSelf->_machine.state != RNCPageCurlStateIdle ||
+        strongSelf->_touchGeneration != touchGeneration ||
+        strongSelf->_touchObserver.touch != nil) {
+      RNCPageCurlLog(@"[page-curl] current-only snapshot dropped (%.1fms): touch interrupted", ms);
+      strongSelf->_currentRefreshPending = YES;
+      if (strongSelf->_machine.state == RNCPageCurlStateIdle && strongSelf->_touchObserver.touch == nil) {
+        [strongSelf refreshCurrentSlotInPlace];
+      }
+      return;
+    }
+    if (error == nil && image != nil) {
+      [strongSelf bakeImage:image intoSlot:RNCPageCurlSlotCurrent];
+      if (strongSelf->_paperColor == nil) {
+        [strongSelf adoptPaperColorFrom:image];
+      }
+      RNCPageCurlLog(@"[page-curl] current-only snapshot done in %.1fms", ms);
+    } else {
+      RNCPageCurlLog(@"[page-curl] current-only snapshot failed in %.1fms error=%@", ms, error);
+    }
+    if (strongSelf->_currentRefreshPending) {
+      [strongSelf refreshCurrentSlotInPlace];
+    }
+  }];
+}
+
 #pragma mark - messages from the content frame
 
 - (void)handleMessage:(NSDictionary *)message
@@ -1350,6 +1427,9 @@ BOOL RNCPageCurlShouldRefusePanForHold(
       case RNCPageCurlEffectBake:
         [self runBakeWithSettle:effect.settle onlyToward:effect.direction];
         break;
+      case RNCPageCurlEffectRefreshCurrent:
+        [self refreshCurrentSlotInPlace];
+        break;
       case RNCPageCurlEffectBlankSlots:
         [self blankAllSlots];
         break;
@@ -1376,6 +1456,10 @@ BOOL RNCPageCurlShouldRefusePanForHold(
 - (void)enterState:(RNCPageCurlState)state reason:(NSString *)reason
 {
   RNCPageCurlLog(@"[page-curl] -> %@ (%@)", RNCPageCurlStateName(state), reason);
+  if (state == RNCPageCurlStateBaking || state == RNCPageCurlStateAnimating || state == RNCPageCurlStateAwaitingSettle) {
+    _fullBakeSerial += 1;
+    _currentRefreshPending = NO;
+  }
   // both overlays follow the state: idle is the webview, bare, with touches reaching it
   _inputBlocker.hidden = state == RNCPageCurlStateIdle;
   if (state == RNCPageCurlStateIdle) {
@@ -1389,6 +1473,9 @@ BOOL RNCPageCurlShouldRefusePanForHold(
       dispatch_async(dispatch_get_main_queue(), ^{
         [weakSelf runQueuedTapTurn];
       });
+    }
+    if (_currentRefreshPending && _touchObserver.touch == nil) {
+      [self refreshCurrentSlotInPlace];
     }
   }
 }
