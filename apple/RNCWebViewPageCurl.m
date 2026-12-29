@@ -8,6 +8,8 @@ BOOL RNCPageCurlLoggingEnabled = NO;
 static const NSTimeInterval RNCPageCurlIntentHoldSeconds = 0.3;
 // the content frame's own tap rule: shorter than this and still
 static const NSTimeInterval RNCPageCurlTapSeconds = 0.3;
+// fallback when UIKit swallows a quick tap (e.g. on selected text or a handle) and never delivers DOM touchend
+static const NSTimeInterval RNCPageCurlTapTimeoutSeconds = 0.35;
 static const NSUInteger RNCPageCurlMaxQueuedTapTurns = 16;
 // sheets curling at once after their turns landed; each holds its page bitmaps
 static const NSUInteger RNCPageCurlMaxFlights = 6;
@@ -85,7 +87,7 @@ static CGFloat RNCPageCurlEaseInOut(CGFloat t)
 // Never recognizes; only reports raw touch begin/end so a tap can be told apart from a drag.
 @interface RNCPageCurlTouchObserver : UIGestureRecognizer
 @property (nonatomic, copy) void (^onTouchesBegan)(void);
-@property (nonatomic, copy) void (^onTouchesEnded)(void);
+@property (nonatomic, copy) void (^onTouchesEnded)(BOOL cancelled);
 @property (nonatomic, assign) CGPoint startPoint;
 @property (nonatomic, assign) CFTimeInterval startTime;
 @property (nonatomic, assign) CFTimeInterval firstMoveTime;
@@ -130,16 +132,16 @@ static CGFloat RNCPageCurlEaseInOut(CGFloat t)
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
 {
   [super touchesEnded:touches withEvent:event];
-  [self finishTouches:touches];
+  [self finishTouches:touches cancelled:NO];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
 {
   [super touchesCancelled:touches withEvent:event];
-  [self finishTouches:touches];
+  [self finishTouches:touches cancelled:YES];
 }
 
-- (void)finishTouches:(NSSet<UITouch *> *)touches
+- (void)finishTouches:(NSSet<UITouch *> *)touches cancelled:(BOOL)cancelled
 {
   UITouch *touch = self.touch;
   if (touch == nil || ![touches containsObject:touch]) {
@@ -147,7 +149,7 @@ static CGFloat RNCPageCurlEaseInOut(CGFloat t)
   }
   self.touch = nil;
   if (self.onTouchesEnded) {
-    self.onTouchesEnded();
+    self.onTouchesEnded(cancelled);
   }
   self.state = UIGestureRecognizerStateFailed;
 }
@@ -523,21 +525,21 @@ typedef struct {
     [strongSelf makeWebPansYieldToCurl];
     [strongSelf emit:@"touch" direction:nil detail:nil];
   };
-  _touchObserver.onTouchesEnded = ^{
+  _touchObserver.onTouchesEnded = ^(BOOL cancelled) {
     __strong __typeof(weakSelf) strongSelf = weakSelf;
     if (strongSelf == nil) {
       return;
     }
     BOOL moved = strongSelf->_touchObserver.moved;
     BOOL quick = CACurrentMediaTime() - strongSelf->_touchObserver.startTime < RNCPageCurlTapSeconds;
-    RNCPageCurlLog(@"[page-curl] touches ended; moved=%d quick=%d state=%@ reachedWebView=%d", moved, quick,
+    RNCPageCurlLog(@"[page-curl] touches ended; moved=%d quick=%d cancelled=%d state=%@ reachedWebView=%d", moved, quick, cancelled,
                    RNCPageCurlStateName(strongSelf->_machine.state), strongSelf->_touchReachedWebView);
-    if (!moved && quick && strongSelf->_touchReachedWebView && strongSelf->_machine.state == RNCPageCurlStateIdle) {
+    if (!cancelled && !moved && quick && strongSelf->_touchReachedWebView && strongSelf->_machine.state == RNCPageCurlStateIdle) {
       [strongSelf apply:[strongSelf->_machine tapped]];
       [strongSelf emit:@"tap" direction:nil detail:nil];
       return;
     }
-    if (!moved && quick && strongSelf->_touchHitBlocker) {
+    if (!cancelled && !moved && quick && strongSelf->_touchHitBlocker) {
       [strongSelf queueTapTurnAt:strongSelf->_touchObserver.startPoint];
     }
     if (strongSelf->_currentRefreshPending && strongSelf->_machine.state == RNCPageCurlStateIdle) {
@@ -1462,6 +1464,17 @@ BOOL RNCPageCurlShouldRefusePanForHold(
   }
   // both overlays follow the state: idle is the webview, bare, with touches reaching it
   _inputBlocker.hidden = state == RNCPageCurlStateIdle;
+  if (state == RNCPageCurlStateAwaitingTapResult) {
+    NSUInteger serial = _machine.stateSerial;
+    NSUInteger teardownCount = _teardownCount;
+    __weak __typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(RNCPageCurlTapTimeoutSeconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      __strong __typeof(weakSelf) strongSelf = weakSelf;
+      if (strongSelf != nil && strongSelf->_teardownCount == teardownCount) {
+        [strongSelf apply:[strongSelf->_machine tapTimedOutForSerial:serial]];
+      }
+    });
+  }
   if (state == RNCPageCurlStateIdle) {
     // sheets still curling stay on screen over the page; taps go through the renderer to the webview
     _renderer.hidden = _flights.count == 0;
