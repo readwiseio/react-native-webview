@@ -293,6 +293,15 @@ NSString *RNCPageCurlStateName(RNCPageCurlState state)
   return effects;
 }
 
+- (NSArray<RNCPageCurlEffect *> *)tapTimedOutForSerial:(NSUInteger)serial
+{
+  NSMutableArray<RNCPageCurlEffect *> *effects = [NSMutableArray array];
+  if (_state == RNCPageCurlStateAwaitingTapResult && _stateSerial == serial) {
+    [self setState:RNCPageCurlStateIdle reason:@"tap timed out" into:effects];
+  }
+  return effects;
+}
+
 - (NSArray<RNCPageCurlEffect *> *)turnBegan
 {
   NSMutableArray<RNCPageCurlEffect *> *effects = [NSMutableArray array];

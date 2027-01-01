@@ -536,6 +536,30 @@ static BOOL Contains(NSArray<RNCPageCurlEffect *> *effects, RNCPageCurlEffectKin
   XCTAssertEqual(_machine.state, RNCPageCurlStateIdle);
 }
 
+- (void)testATapTimeoutOpensInputForMatchingSerial
+{
+  [self bakeFirstPage];
+  [_machine tapped];
+  NSUInteger serial = _machine.stateSerial;
+  XCTAssertEqualObjects(Describe([_machine tapTimedOutForSerial:serial]), (@[@"state idle (tap timed out)"]));
+  XCTAssertTrue(_machine.canBeginTurn);
+  // a late touchEnd after timeout is a harmless no-op
+  XCTAssertEqualObjects(Describe([_machine touchEnded]), (@[]));
+}
+
+- (void)testAStaleTapTimeoutDoesNotUnlockANewerTap
+{
+  [self bakeFirstPage];
+  [_machine tapped];
+  NSUInteger firstSerial = _machine.stateSerial;
+  [_machine touchEnded];
+  [_machine tapped];
+  NSUInteger secondSerial = _machine.stateSerial;
+  XCTAssertEqualObjects(Describe([_machine tapTimedOutForSerial:firstSerial]), (@[]));
+  XCTAssertEqual(_machine.state, RNCPageCurlStateAwaitingTapResult);
+  XCTAssertEqualObjects(Describe([_machine tapTimedOutForSerial:secondSerial]), (@[@"state idle (tap timed out)"]));
+}
+
 #pragma mark - unsettled and rebake requests
 
 - (void)testUnsettledWhileIdleWaitsForTheSettle

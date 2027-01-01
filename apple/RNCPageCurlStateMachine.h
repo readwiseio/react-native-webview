@@ -71,6 +71,7 @@ typedef NS_ENUM(NSInteger, RNCPageCurlEffectKind) {
 
 // the finger
 - (NSArray<RNCPageCurlEffect *> *)tapped;
+- (NSArray<RNCPageCurlEffect *> *)tapTimedOutForSerial:(NSUInteger)serial;
 - (NSArray<RNCPageCurlEffect *> *)turnBegan;
 - (NSArray<RNCPageCurlEffect *> *)turnFinishedToward:(NSString *)direction completed:(BOOL)completed;
 
